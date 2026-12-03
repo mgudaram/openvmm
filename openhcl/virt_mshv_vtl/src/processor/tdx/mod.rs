@@ -98,6 +98,7 @@ use x86defs::X64_EFER_SVME;
 use x86defs::X86X_MSR_EFER;
 use x86defs::apic::X2APIC_MSR_BASE;
 use x86defs::tdx::TDX_REPORT_DATA_SIZE;
+use x86defs::tdx::TDX_REPORT_MAC_SIZE;
 use x86defs::tdx::TdCallResultCode;
 use x86defs::tdx::TdVmCallR10Result;
 use x86defs::tdx::TdxGp;
@@ -3736,6 +3737,7 @@ impl UhHypercallHandler<'_, '_, TdxBacked> {
             hv1_hypercall::HvInstallIntercept,
             hv1_hypercall::HvAssertVirtualInterrupt,
             hv1_hypercall::HvTdxVmCallGetReport,
+            hv1_hypercall::HvTdxVmCallVerifyReport,
             hv1_hypercall::HvTdxVmCallGetSealingKey,
         ]
     );
@@ -4527,6 +4529,39 @@ impl hv1_hypercall::TdxVmCallGetReport for UhHypercallHandler<'_, '_, TdxBacked>
         }
 
         Ok(())
+    }
+}
+
+impl hv1_hypercall::TdxVmCallVerifyReport for UhHypercallHandler<'_, '_, TdxBacked> {
+    fn verify_report(&self, partition_id: u64, report_gpa: u64) -> hvdef::HvResult<()> {
+        let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
+        let mut report_mac = [0; TDX_REPORT_MAC_SIZE];
+        guest_memory
+            .read_at(report_gpa, &mut report_mac)
+            .map_err(|err| {
+                tracelimit::warn_ratelimited!(
+                    partition_id,
+                    report_gpa,
+                    error = &err as &dyn std::error::Error,
+                    "failed to read TD report MAC from guest memory"
+                );
+                HvError::OperationFailed
+            })?;
+
+        let tdx = tdx_guest_device::TdxGuestDevice::open().map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "failed to open /dev/tdx_guest"
+            );
+            HvError::OperationFailed
+        })?;
+        tdx.verify_report(report_mac).map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "failed to verify TD report MAC"
+            );
+            HvError::OperationFailed
+        })
     }
 }
 

@@ -1106,6 +1106,27 @@ impl<T: TdxVmCallGetReport> HypercallDispatch<HvTdxVmCallGetReport> for T
     }
 }
 
+/// Implements the `HvTdxVmCallVerifyReport` hypercall.
+pub trait TdxVmCallVerifyReport {
+    /// Verify a report MAC structure in guest memory.
+    fn verify_report(&self, partition_id: u64, report_gpa: u64) -> HvResult<()>;
+}
+
+/// Defines the `HvTdxVmCallVerifyReport` hypercall.
+pub type HvTdxVmCallVerifyReport = SimpleHypercall<
+    defs::TdxVmCallVerifyReport,
+    (),
+    { HypercallCode::HvCallTdxVmCallVerifyReport.0 },
+>;
+
+impl<T: TdxVmCallVerifyReport> HypercallDispatch<HvTdxVmCallVerifyReport> for T {
+    fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
+        HvTdxVmCallVerifyReport::run(params, |input| {
+            self.verify_report(input.partition_id, input.report_gpa)
+        })
+    }
+}
+
 /// Implements the `HvTdxVmCallGetSealingKey` hypercall.
 pub trait TdxVmCallGetKey {
     /// Get a TDX sealing key.

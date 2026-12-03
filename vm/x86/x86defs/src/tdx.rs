@@ -18,6 +18,9 @@ pub const RESET_VECTOR_PAGE: u64 = 0xfffff000;
 /// Size of the [`TdReport`].
 pub const TDX_REPORT_SIZE: usize = 0x400;
 
+/// Size of the [`ReportMac`].
+pub const TDX_REPORT_MAC_SIZE: usize = 0x100;
+
 /// Size of `report_data` member in [`ReportMac`].
 pub const TDX_REPORT_DATA_SIZE: usize = 64;
 
@@ -738,6 +741,8 @@ pub struct ReportMac {
     /// The MAC over above data.
     pub mac: [u8; 32],
 }
+
+static_assertions::const_assert_eq!(TDX_REPORT_MAC_SIZE, size_of::<ReportMac>());
 
 /// See `REPORTTYPE` in Table 3.32, "Intel TDX Module v1.5 ABI specification", March 2024.
 #[repr(C)]

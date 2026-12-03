@@ -12,6 +12,7 @@ use thiserror::Error;
 use x86defs::tdx::TDX_KEY_REQUEST_SIZE;
 use x86defs::tdx::TDX_KEY_SIZE;
 use x86defs::tdx::TDX_REPORT_DATA_SIZE;
+use x86defs::tdx::TDX_REPORT_MAC_SIZE;
 use x86defs::tdx::TdReport;
 use zerocopy::FromZeros;
 
@@ -21,6 +22,9 @@ pub const TDX_CMD_GET_REPORT0_IOC_TYPE: u8 = b'T';
 /// Ioctl type defined by Linux.
 pub const TDX_CMD_GET_KEY0_IOC_TYPE: u8 = b'U';
 
+/// Ioctl type proposed for report verification.
+pub const TDX_CMD_VERIFY_REPORT0_IOC_TYPE: u8 = b'V';
+
 #[expect(missing_docs)] // self-explanatory fields
 #[derive(Debug, Error)]
 pub enum Error {
@@ -28,6 +32,8 @@ pub enum Error {
     OpenDevTdxGuest(#[source] std::io::Error),
     #[error("TDX_CMD_GET_REPORT0 ioctl failed")]
     TdxGetReportIoctl(#[source] nix::Error),
+    #[error("TDX_CMD_VERIFY_REPORT0 ioctl failed")]
+    TdxVerifyReportIoctl(#[source] nix::Error),
     #[error("TDX_CMD_GET_KEY0 ioctl failed")]
     TdxGetKeyIoctl(#[source] nix::Error),
 }
@@ -47,6 +53,19 @@ nix::ioctl_readwrite!(
     TDX_CMD_GET_REPORT0_IOC_TYPE,
     0x1,
     TdxReportReq
+);
+
+#[repr(C)]
+struct TdxVerifyReportReq {
+    report_mac: [u8; TDX_REPORT_MAC_SIZE],
+}
+
+nix::ioctl_readwrite!(
+    /// Proposed `TDX_CMD_VERIFY_REPORT0` ioctl.
+    tdx_verify_report0,
+    TDX_CMD_VERIFY_REPORT0_IOC_TYPE,
+    0x1,
+    TdxVerifyReportReq
 );
 
 /// Ioctl struct defined by Linux.
@@ -97,6 +116,25 @@ impl TdxGuestDevice {
         }
 
         Ok(tdx_report_request.td_report)
+    }
+
+    /// Verify a report MAC using the proposed `TDX_CMD_VERIFY_REPORT0` ioctl.
+    ///
+    /// The proposed kernel ABI is `_IOWR('V', 1, struct tdx_verify_report_req)`, where
+    /// the request consists of the 256-byte REPORTMACSTRUCT. The kernel must
+    /// pass it to TDG.MR.VERIFYREPORT and return zero on
+    /// success or an error if verification fails. This does not check the
+    /// report's TEE_TCB_INFO or TDINFO against the hashes in REPORTMACSTRUCT.
+    pub fn verify_report(&self, report_mac: [u8; TDX_REPORT_MAC_SIZE]) -> Result<(), Error> {
+        let mut request = TdxVerifyReportReq { report_mac };
+
+        // SAFETY: The request has the layout required by the ioctl.
+        unsafe {
+            tdx_verify_report0(self.file.as_raw_fd(), &mut request)
+                .map_err(Error::TdxVerifyReportIoctl)?;
+        }
+
+        Ok(())
     }
 
     /// Invoke the `TDX_CMD_GET_KEY0` ioctl via the device.

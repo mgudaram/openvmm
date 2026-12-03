@@ -2507,6 +2507,15 @@ pub mod hypercall {
         pub report_data: [u8; x86defs::tdx::TDX_REPORT_DATA_SIZE],
     }
 
+    /// Input for verifying a TDX report MAC structure in guest memory.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
+    pub struct TdxVmCallVerifyReport {
+        pub partition_id: u64,
+        /// GPA of the 256-byte report MAC structure.
+        pub report_gpa: u64,
+    }
+
     #[repr(C)]
     #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub struct TdxVmCallGetSealingKey {
