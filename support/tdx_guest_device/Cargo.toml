@@ -10,6 +10,7 @@ rust-version.workspace = true
 zerocopy.workspace = true
 nix = { workspace = true, features = ["ioctl"] }
 thiserror.workspace = true
+tracing.workspace = true
 x86defs.workspace = true
 
 [lints]
