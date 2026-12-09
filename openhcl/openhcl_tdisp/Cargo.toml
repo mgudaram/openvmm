@@ -9,8 +9,10 @@ edition.workspace = true
 [dependencies]
 tdisp.workspace = true
 tdisp_proto.workspace = true
+mesh.workspace = true
 
 anyhow.workspace = true
+parking_lot.workspace = true
 
 [lints]
 workspace = true

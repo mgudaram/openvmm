@@ -27,8 +27,12 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use memory_range::MemoryRange;
 use openhcl_tdisp::TdispDeviceInfoType;
-use openhcl_tdisp::TdispVirtualDeviceInterface;
 use openhcl_tdisp::TdispReportType;
+use openhcl_tdisp::TdispVirtualDeviceInterface;
+use openhcl_tdisp::TeeIoDeviceData;
+use openhcl_tdisp::TeeIoDeviceDataStore;
+use openhcl_tdisp::TeeIoDeviceReports;
+use openhcl_tdisp::TeeIoReportKind;
 use pci_core::spec::hwid::HardwareIds;
 use sha2::Digest;
 use sha2::Sha384;
@@ -98,6 +102,12 @@ pub struct VpciRelay {
     mmio_range: MemoryRange,
     #[inspect(skip)]
     mmio_access: Box<dyn CreateMemoryAccess>,
+    #[inspect(skip)]
+    teeio_device_data: TeeIoDeviceDataStore,
+    #[inspect(skip)]
+    report_recollect_recv: Option<mesh::Receiver<(u64, u64)>>,
+    #[inspect(skip)]
+    report_recollect_requested: Option<(u64, u64)>,
     #[inspect(iter_by_index)]
     allowed_devices: Vec<AllowedDevice>,
     #[inspect(hex)]
@@ -109,6 +119,10 @@ pub struct VpciRelay {
 struct RelayedDevice {
     bus_instance_id: Guid,
     bus_client: VpciClient,
+    #[inspect(skip)]
+    tdisp_device: Option<Arc<VpciDevice>>,
+    #[inspect(skip)]
+    teeio_gfunction_id: Option<u64>,
     #[inspect(skip)]
     removed: VpciDeviceEject,
     #[inspect(skip)]
@@ -132,6 +146,71 @@ pub struct DmarTarget {
     pub reserved: [u8; 7],
 }
 
+const TEEIO_DEVICE_STATUS_TEMPLATE: &str = r#"{
+  "tdisp_device_status": {
+    "device_identity": {
+      "g_function_id": {
+        "value": "$GFUNCTION_ID",
+        "description": "Global Function Identifier",
+        "valid": null
+      },
+      "device_instance_id": {
+        "value": null,
+        "description": "Unique Device Instance Identifier",
+        "valid": null
+      }
+    },
+    "device_manufacture_info": {
+      "manufacturer_name": {
+        "value": null,
+        "valid": null
+      },
+      "manufacturer_id": {
+        "value": null,
+        "valid": null
+      },
+      "product_name": {
+        "value": null,
+        "valid": null
+      },
+      "product_version": {
+        "value": null,
+        "valid": null
+      },
+      "serial_number": {
+        "value": null,
+        "valid": null
+      },
+      "firmware_version": {
+        "value": null,
+        "valid": null
+      },
+      "hardware_version": {
+        "value": null,
+        "valid": null
+      },
+      "manufacturing_date": {
+        "value": null,
+        "valid": null
+      }
+    },
+    "tdisp_status": {
+      "tdi_state": {
+        "value": null,
+        "description": "Current TDI State Machine Status",
+        "allowed_values": ["CONFIG", "RUN", "ERROR", "CONFIG_LOCKED"],
+        "expected": "RUN",
+        "valid": null
+      }
+    }
+  }
+}"#;
+
+fn teeio_device_status_template(gfunction_id: u64) -> Vec<u8> {
+    TEEIO_DEVICE_STATUS_TEMPLATE
+        .replace("$GFUNCTION_ID", &format!("{gfunction_id:#018x}"))
+        .into_bytes()
+}
 
 impl RelayedDevice {
     async fn remove(self) {
@@ -300,6 +379,7 @@ impl VpciRelay {
         mmio_range: MemoryRange,
         mmio_access: Box<dyn CreateMemoryAccess>,
         vtom: Option<u64>,
+        teeio_device_data: TeeIoDeviceDataStore,
         options: VpciRelayOptions,
     ) -> Self {
         Self {
@@ -311,6 +391,9 @@ impl VpciRelay {
             devices: slab::Slab::new(),
             mmio_range,
             mmio_access,
+            report_recollect_recv: teeio_device_data.take_report_recollection_receiver(),
+            report_recollect_requested: None,
+            teeio_device_data,
             allowed_devices: Vec::new(),
             vtom,
             options,
@@ -323,6 +406,27 @@ impl VpciRelay {
     /// Note that if no devices are on the list, then all devices are allowed.
     pub fn add_allowed_device(&mut self, dev: AllowedDevice) {
         self.allowed_devices.push(dev);
+    }
+
+    /// Returns the cached status data for currently relayed TEE-IO devices.
+    pub fn teeio_device_data(&self) -> Vec<TeeIoDeviceData> {
+        self.teeio_device_data.snapshot()
+    }
+
+    /// Updates the provider-defined status bytes for a cached TEE-IO device.
+    pub fn update_teeio_device_status_data(
+        &mut self,
+        gfunction_id: u64,
+        status_data: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        tracing::info!(
+            gfunction_id,
+            status_data_len = status_data.len(),
+            status_data = %String::from_utf8_lossy(&status_data),
+            "updating cached TEE-IO device status data"
+        );
+        self.teeio_device_data
+            .update_status_data(gfunction_id, status_data)
     }
 
     /// Wait for the relay to be ready. This might never return. This call is cancellable.
@@ -344,6 +448,21 @@ impl VpciRelay {
                 self.new_buses.push(bus);
                 return Poll::Ready(());
             }
+            let recollect_receiver_closed = if let Some(recv) = &mut self.report_recollect_recv {
+                match recv.poll_next_unpin(cx) {
+                    Poll::Ready(Some(request)) => {
+                        self.report_recollect_requested = Some(request);
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(None) => true,
+                    Poll::Pending => false,
+                }
+            } else {
+                false
+            };
+            if recollect_receiver_closed {
+                self.report_recollect_recv = None;
+            }
             Poll::Pending
         })
         .await
@@ -358,6 +477,11 @@ impl VpciRelay {
         let mut i = 0;
         while i < self.devices.len() {
             if self.devices[i].ready_to_remove {
+                if let Some(gfunction_id) = self.devices[i].teeio_gfunction_id {
+                    self.teeio_device_data
+                        .remove(gfunction_id)
+                        .context("failed to remove cached TEE-IO device data")?;
+                }
                 let dev = self.devices.remove(i);
                 dev.remove().await;
             } else {
@@ -367,7 +491,93 @@ impl VpciRelay {
         while let Some(bus) = self.new_buses.pop() {
             self.relay_vpci_bus(chipset, units, bus).await?;
         }
+        if let Some((request_id, gfunction_id)) = self.report_recollect_requested.take() {
+            let result = self.recollect_tdisp_reports(gfunction_id).await;
+            self.teeio_device_data
+                .complete_report_recollection(request_id, result);
+        }
         Ok(())
+    }
+
+    async fn recollect_tdisp_reports(
+        &self,
+        gfunction_id: u64,
+    ) -> anyhow::Result<TeeIoDeviceReports> {
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|(_, device)| device.teeio_gfunction_id == Some(gfunction_id))
+            .and_then(|(_, device)| device.tdisp_device.clone())
+        else {
+            anyhow::bail!("TEE-IO device {gfunction_id:#x} is not currently relayed");
+        };
+
+        let mut reports = TeeIoDeviceReports {
+            gfunction_id,
+            ..Default::default()
+        };
+        let mut failures = Vec::new();
+        for (report_type, report_name, report_kind) in [
+            (
+                TdispReportType::BindReport,
+                "bind report",
+                TeeIoReportKind::Bind,
+            ),
+            (
+                TdispReportType::DeviceInfoRecollection,
+                "device attestation report",
+                TeeIoReportKind::Attestation,
+            ),
+            (
+                TdispReportType::InterfaceReportRecollection,
+                "interface report",
+                TeeIoReportKind::Interface,
+            ),
+        ] {
+            match device.tdisp_get_device_report(&report_type).await {
+                Ok(report) => {
+                    let report_hex = report
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    tracing::info!(
+                        gfunction_id,
+                        report_type = ?report_type,
+                        report_name,
+                        report_len = report.len(),
+                        report = %report_hex,
+                        "recollected TEE-IO report over VMBus"
+                    );
+                    match report_kind {
+                        TeeIoReportKind::Interface => reports.interface_report = Some(report),
+                        TeeIoReportKind::Attestation => reports.attestation_report = Some(report),
+                        TeeIoReportKind::Bind => reports.bind_report = Some(report),
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("{report_name}: {err:#}"));
+                    tracing::warn!(
+                        gfunction_id,
+                        report_type = ?report_type,
+                        report_name,
+                        error = %err,
+                        "failed to recollect TEE-IO report over VMBus"
+                    );
+                }
+            }
+        }
+
+        if reports.interface_report.is_none()
+            && reports.attestation_report.is_none()
+            && reports.bind_report.is_none()
+        {
+            anyhow::bail!(
+                "failed to recollect TEE-IO reports for GFunctionID {gfunction_id:#x}: {}",
+                failures.join("; ")
+            );
+        }
+
+        Ok(reports)
     }
 
     async fn relay_vpci_bus(
@@ -454,14 +664,21 @@ impl VpciRelay {
 
         tracing::info!("relay_vpci_bus: vpci_device creation\n");
 
-        if self.options.test_tdisp_flow {
+        let teeio_device_data = if self.options.test_tdisp_flow {
             Self::tdisp_test_mock_flow(vpci_device.clone())
                 .await
                 .expect("failed to exercise TDISP flow test");
+            None
         } else if self.options.startup_tdisp_flow {
             self.tdisp_startup_flow(vpci_device.clone(), mmio_gpa, mmio_size)
-                .await?;
-        }
+                .await?
+        } else {
+            None
+        };
+        let teeio_gfunction_id = teeio_device_data
+            .as_ref()
+            .map(|device_data| device_data.gfunction_id);
+        let tdisp_device = teeio_gfunction_id.map(|_| vpci_device.clone());
 
         let device_name = format!("assigned_device:vpci-{instance_id}");
         tracing::info!(
@@ -510,11 +727,20 @@ impl VpciRelay {
         entry.insert(RelayedDevice {
             bus_instance_id: instance_id,
             bus_client: vpci_client,
+            tdisp_device,
+            teeio_gfunction_id,
             removed,
             bus_unit,
             device_unit,
             ready_to_remove: false,
         });
+
+        if let Some(device_data) = teeio_device_data {
+            if let Err(err) = self.teeio_device_data.insert(device_data) {
+                self.devices.remove(device_slot).remove().await;
+                return Err(err.context("failed to cache TEE-IO device data"));
+            }
+        }
 
         state_units.start_stopped_units().await;
         Ok(())
@@ -558,7 +784,7 @@ impl VpciRelay {
         device: Arc<VpciDevice>,
         mmio_gpa: u64,
         mmio_size: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<TeeIoDeviceData>> {
         let device_interface_info = match device.tdisp_get_device_interface_info().await {
             Ok(info) => info,
             Err(err) => {
@@ -566,7 +792,7 @@ impl VpciRelay {
                     error = %err,
                     "device did not negotiate TDISP protocol, skipping TDISP startup"
                 );
-                return Ok(());
+                return Ok(None);
             }
         };
 
@@ -694,7 +920,6 @@ impl VpciRelay {
                     tdi_rd_report_hash_value,
                     requested_hash_bytes,
                     hash_bytes_len,
-                    tdi_rd_report_hash_hex = %tdi_rd_report_hash_hex,
                     "TDG.TDI.RD tdcall completed during TDISP startup"
                 );
             }
@@ -715,8 +940,13 @@ impl VpciRelay {
             .context("failed to retrieve TDI report")?;
 
         tracing::info!(
-            ?tdi_report_buffer,
+            tdi_report_len = tdi_report_buffer.len(),
             "received TDI report during TDISP startup"
+        );
+        self.teeio_device_data.cache_first_report(
+            tdi_device_id,
+            TeeIoReportKind::Interface,
+            tdi_report_buffer.clone(),
         );
 
         let tdi_report_sha384 = Sha384::digest(&tdi_report_buffer);
@@ -724,24 +954,11 @@ impl VpciRelay {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        tracing::info!(
-            tdi_report_len = tdi_report_buffer.len(),
-            tdi_report_sha384 = %tdi_report_sha384_hex,
-            "computed SHA-384 digest for TDI report"
-        );
-
         if let Some(tdi_rd_report_hash_hex_from_gpa) = tdi_rd_report_hash_hex_from_gpa {
             if tdi_rd_report_hash_hex_from_gpa == tdi_report_sha384_hex {
-                tracing::info!(
-                    tdi_report_sha384 = %tdi_report_sha384_hex,
-                    "TDG.TDI.RD report hash matches SHA-384 digest of TDI report"
-                );
+                tracing::info!("TDG.TDI.RD report hash matches TDI report");
             } else {
-                tracing::warn!(
-                    tdi_rd_report_hash_hex_from_gpa = %tdi_rd_report_hash_hex_from_gpa,
-                    tdi_report_sha384 = %tdi_report_sha384_hex,
-                    "TDG.TDI.RD report hash does not match SHA-384 digest of TDI report"
-                );
+                tracing::warn!("TDG.TDI.RD report hash does not match TDI report");
             }
         } else {
             tracing::warn!(
@@ -752,11 +969,6 @@ impl VpciRelay {
         let tdi_report = tdisp::devicereport::deserialize_tdi_report(&tdi_report_buffer)
             .context("failed to deserialize TDI report")?;
 
-        tracing::info!(
-            ?tdi_report,
-            "received TDI report during TDISP startup"
-        );
-
         // Query device info via the GetDeviceInfo command path. Do not fail
         // startup if unsupported so diagnostics can continue.
         match device
@@ -765,8 +977,13 @@ impl VpciRelay {
         {
             Ok(device_info_buffer) => {
                 tracing::info!(
-                    ?device_info_buffer,
+                    tdi_deviceinfo_report_len = device_info_buffer.len(),
                     "received GetDeviceInfo response during TDISP startup"
+                );
+                self.teeio_device_data.cache_first_report(
+                    tdi_device_id,
+                    TeeIoReportKind::Attestation,
+                    device_info_buffer.clone(),
                 );
 
                 let tdi_deviceinfo_report_sha384 = Sha384::digest(&device_info_buffer);
@@ -774,12 +991,6 @@ impl VpciRelay {
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>();
-                tracing::info!(
-                    tdi_deviceinfo_report_len = device_info_buffer.len(),
-                    tdi_deviceinfo_report_sha384 = %tdi_deviceinfo_report_sha384_hex,
-                    "computed SHA-384 digest for TDI deviceinfo report"
-                );
-
                 const TDI_RD_FIELD_DEVICE_ATTESTATION_HASH: u64 = 4;
                 // Allocate private VTL2 DRAM page for device attestation hash.
                 // Must use LockedMemorySpawner (private VTL2 RAM), not dma_client (shared on TDX).
@@ -821,21 +1032,13 @@ impl VpciRelay {
                     gpa = tdi_rd_attestation_pageaddr,
                     requested_attestation_hash_bytes,
                     attestation_hash_bytes_len,
-                    tdi_rd_device_attestation_hash_hex = %tdi_rd_device_attestation_hash_hex,
                     "read device attestation hash via TDG.TDI.RD"
                 );
 
                 if tdi_rd_device_attestation_hash_hex == tdi_deviceinfo_report_sha384_hex {
-                    tracing::info!(
-                        tdi_deviceinfo_report_sha384 = %tdi_deviceinfo_report_sha384_hex,
-                        "TDG.TDI.RD device attestation hash matches SHA-384 digest of GetDeviceInfo buffer"
-                    );
+                    tracing::info!("TDG.TDI.RD device attestation hash matches GetDeviceInfo buffer");
                 } else {
-                    tracing::warn!(
-                        tdi_rd_device_attestation_hash_hex = %tdi_rd_device_attestation_hash_hex,
-                        tdi_deviceinfo_report_sha384 = %tdi_deviceinfo_report_sha384_hex,
-                        "TDG.TDI.RD device attestation hash does not match SHA-384 digest of GetDeviceInfo buffer"
-                    );
+                    tracing::warn!("TDG.TDI.RD device attestation hash does not match GetDeviceInfo buffer");
                 }
                 
             }
@@ -855,6 +1058,11 @@ impl VpciRelay {
                 tracing::info!(
                     bind_report_len = bind_report_buffer.len(),
                     "received bind report during TDISP startup"
+                );
+                self.teeio_device_data.cache_first_report(
+                    tdi_device_id,
+                    TeeIoReportKind::Bind,
+                    bind_report_buffer,
                 );
             }
             Err(err) => {
@@ -1043,6 +1251,7 @@ impl VpciRelay {
             }
         }
 
+        // Recollection responses are only used for verification and are never cached.
         let tdi_rd_recollect_report_hash =
             match Self::tdcall_recollect_tdi_report_hash(
                 tdi_device_id,
@@ -1078,6 +1287,8 @@ impl VpciRelay {
                 match tdi_rd_recollect_report_hash {
                     Some(hash) if hash.as_slice() == report_sha384.as_slice() => {
                         tracing::info!(
+                            tdi_rd_hash = %hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                            report_sha384 = %report_sha384_hex,
                             "TDG.TDI.RD recollected report hash matches the VMBus report"
                         );
                     }
@@ -1101,7 +1312,9 @@ impl VpciRelay {
 
                 match tdisp::devicereport::deserialize_tdi_report(&report_buffer) {
                     Ok(report) => tracing::info!(?report, "decoded recollected TDI interface report"),
-                    Err(err) => tracing::warn!(error = %err, "failed to decode recollected TDI interface report"),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to decode recollected TDI interface report")
+                    }
                 }
             }
             Err(err) => {
@@ -1133,6 +1346,7 @@ impl VpciRelay {
                     Ok(hash) if hash.as_slice() == tdi_deviceinfo_report_sha384.as_slice() => {
                         tracing::info!(
                             method,
+                            tdi_rd_device_attestation_hash = %hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                             tdi_deviceinfo_report_sha384 = %tdi_deviceinfo_report_sha384_hex,
                             "TDG.TDI.RD device attestation hash matches recollected VMBus report"
                         );
@@ -1170,7 +1384,16 @@ impl VpciRelay {
 
         tracing::info!("TDISP startup flow completed");
 
-        Ok(())
+        let device_data = TeeIoDeviceData {
+            gfunction_id: tdi_device_id,
+            status_data: teeio_device_status_template(tdi_device_id),
+        };
+        tracing::info!(
+            gfunction_id = device_data.gfunction_id,
+            status_data = %String::from_utf8_lossy(&device_data.status_data),
+            "caching TEE-IO device status data"
+        );
+        Ok(Some(device_data))
     }
 }
 

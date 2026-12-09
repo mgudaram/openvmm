@@ -23,6 +23,7 @@ impl RunContext<'_> {
     ) -> anyhow::Result<TestResult> {
         let params = UhPartitionNewParams {
             isolation,
+            teeio_device_data: Default::default(),
             hide_isolation: false,
             lower_vtl_memory_layout: &self.state.memory_layout,
             topology: &self.state.processor_topology,

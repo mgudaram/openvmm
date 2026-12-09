@@ -114,6 +114,7 @@ use openhcl_dma_manager::DmaClientParameters;
 use openhcl_dma_manager::DmaClientSpawner;
 use openhcl_dma_manager::LowerVtlPermissionPolicy;
 use openhcl_dma_manager::OpenhclDmaManager;
+use openhcl_tdisp::TeeIoDeviceDataStore;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::local::LocalDriver;
@@ -1874,9 +1875,11 @@ async fn new_underhill_vm(
 
     // Construct the underhill partition instance. This contains much of the configuration of the guest deposited by
     // the host, along with additional device configuration and transports.
+    let teeio_device_data = TeeIoDeviceDataStore::default();
     let params = UhPartitionNewParams {
         lower_vtl_memory_layout: &mem_layout,
         isolation,
+        teeio_device_data: teeio_device_data.clone(),
         topology: &processor_topology,
         cvm_cpuid_info: runtime_params.cvm_cpuid_info(),
         snp_secrets: runtime_params.snp_secrets(),
@@ -3223,6 +3226,7 @@ async fn new_underhill_vm(
                         )
                     },
                     vtom,
+                    teeio_device_data.clone(),
                     VpciRelayOptions {
                         // Exercises a mocked TDISP flow for emulated TDISP devices produced by OpenVMM tests.
                         test_tdisp_flow: matches!(

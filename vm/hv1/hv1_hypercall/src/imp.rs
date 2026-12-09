@@ -26,7 +26,6 @@ use hvdef::hypercall::HvRegisterAssoc;
 use hvdef::hypercall::HypercallOutput;
 use hvdef::hypercall::VtlPermissionSet;
 use x86defs::tdx::TDX_KEY_REQUEST_SIZE;
-use x86defs::tdx::TDX_REPORT_DATA_SIZE;
 use zerocopy::IntoBytes;
 
 /// Implements the `HvPostMessage` hypercall.
@@ -1075,13 +1074,15 @@ impl<T: RestorePartitionTime> HypercallDispatch<HvRestorePartitionTime> for T {
 
 /// Implements the `HvTdxVmCallGetReport` hypercall.
 pub trait TdxVmCallGetReport {
-    /// Get TD report.
+    /// Get a TDX report using the GPA-list-based report request.
     fn get_report(
         &self,
-        partition_id: u64,
-        report_gpa: u64,
-        vmpl: u32,
-        report_data: [u8; TDX_REPORT_DATA_SIZE],
+        report_type: u32,
+        reserved: u32,
+        input_gpa_cnt: u32,
+        output_gpa_cnt: u32,
+        input_gpa_list: u64,
+        output_gpa_list: u64,
     ) -> HvResult<()>;
 }
 
@@ -1097,10 +1098,12 @@ impl<T: TdxVmCallGetReport> HypercallDispatch<HvTdxVmCallGetReport> for T
     fn dispatch(&mut self, params: HypercallParameters<'_>) -> HypercallOutput {
         HvTdxVmCallGetReport::run(params, |input| {
             self.get_report(
-                input.partition_id,
-                input.report_gpa,
-                input.vmpl,
-                input.report_data,
+                input.report_type,
+                input.reserved,
+                input.input_gpa_cnt,
+                input.output_gpa_cnt,
+                input.input_gpa_list,
+                input.output_gpa_list,
             )
         })
     }

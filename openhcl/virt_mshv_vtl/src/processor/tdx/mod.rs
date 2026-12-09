@@ -48,6 +48,10 @@ use hvdef::HvX64RegisterName;
 use hvdef::Vtl;
 use hvdef::hypercall::HvFlushFlags;
 use hvdef::hypercall::HvGvaRange;
+use hvdef::hypercall::TDX_REPORT_TYPE_TEEIO;
+use hvdef::hypercall::TDX_REPORT_TYPE_TEEIO_RECOLLECT;
+use hvdef::hypercall::TDX_REPORT_TYPE_TEEIO_STATUS;
+use hvdef::hypercall::TDX_REPORT_TYPE_V1;
 use inspect::Inspect;
 use inspect::InspectMut;
 use inspect_counters::Counter;
@@ -4484,48 +4488,566 @@ impl hv1_hypercall::FlushVirtualAddressSpaceEx for UhHypercallHandler<'_, '_, Td
 impl hv1_hypercall::TdxVmCallGetReport for UhHypercallHandler<'_, '_, TdxBacked> {
     fn get_report(
         &self,
-        partition_id: u64,
-        report_gpa: u64,
-        vmpl: u32,
-        report_data: [u8; TDX_REPORT_DATA_SIZE],
+        report_type: u32,
+        reserved: u32,
+        input_gpa_cnt: u32,
+        output_gpa_cnt: u32,
+        input_gpa_list: u64,
+        output_gpa_list: u64,
     ) -> hvdef::HvResult<()> {
         tracelimit::info_ratelimited!(
-            partition_id,
-            report_gpa,
-            vmpl,
-            "handled get report!!!");
+            report_type,
+            reserved,
+            input_gpa_cnt,
+            output_gpa_cnt,
+            input_gpa_list,
+            output_gpa_list,
+            "TDX get-report"
+        );
 
-        let tdx = match tdx_guest_device::TdxGuestDevice::open() {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    error = &err as &dyn std::error::Error,
-                    "failed to open /dev/tdx_guest"
-                );
-                return hvdef::HvResult::Err(HvError::OperationFailed);
+        match report_type {
+            TDX_REPORT_TYPE_V1 => self.report_type_v1(
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                input_gpa_list,
+                output_gpa_list,
+            ),
+            TDX_REPORT_TYPE_TEEIO => self.report_type_teeio(
+                report_type,
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                input_gpa_list,
+                output_gpa_list,
+                false,
+            ),
+            TDX_REPORT_TYPE_TEEIO_RECOLLECT => self.report_type_teeio(
+                report_type,
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                input_gpa_list,
+                output_gpa_list,
+                true,
+            ),
+            TDX_REPORT_TYPE_TEEIO_STATUS => self.report_type_teeio_status(
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                output_gpa_list,
+            ),
+            _ => {
+                tracelimit::warn_ratelimited!(report_type, "unsupported TDX report type");
+                return Err(HvError::InvalidParameter);
             }
-        };
+        }
+    }
+}
 
-        let report = match tdx.get_report(report_data, vmpl) {
-            Ok(v) => v,
-            Err(err) => {
-                tracing::warn!(
-                    error = &err as &dyn std::error::Error,
-                    "failed to get TD report"
-                );
-                return hvdef::HvResult::Err(HvError::OperationFailed);
-            }
-        };
+impl UhHypercallHandler<'_, '_, TdxBacked> {
+    fn report_type_teeio(
+        &self,
+        report_type: u32,
+        reserved: u32,
+        input_gpa_cnt: u32,
+        output_gpa_cnt: u32,
+        input_gpa_list: u64,
+        output_gpa_list: u64,
+        recollect: bool,
+    ) -> hvdef::HvResult<()> {
+        const OUTPUT_PAGE_COUNT: usize = 2;
+        const REPORT_HEADER_SIZE: usize = 8 + 4 + 3 * 4;
+
+        if reserved != 0 || input_gpa_cnt != 1 || output_gpa_cnt != OUTPUT_PAGE_COUNT as u32 {
+            tracelimit::warn_ratelimited!(
+                report_type,
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                "invalid GPA-list counts for TEE-IO report"
+            );
+            return Err(HvError::InvalidParameter);
+        }
 
         let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
 
-        if let Err(err) = guest_memory.write_at(report_gpa, report.as_bytes()) {
-            tracing::warn!(
-                report_gpa,
-                error = &err as &dyn std::error::Error,
-                "failed to write TD report to guest memory"
+        let mut input_gpa_bytes = [0; 8];
+        guest_memory
+            .read_at(input_gpa_list, &mut input_gpa_bytes)
+            .map_err(|err| {
+                tracelimit::warn_ratelimited!(
+                    input_gpa_list,
+                    error = &err as &dyn std::error::Error,
+                    "failed to read TEE-IO input GPA list"
+                );
+                HvError::OperationFailed
+            })?;
+        let gfunction_id_gpa = u64::from_le_bytes(input_gpa_bytes);
+        let mut gfunction_id_bytes = [0; 8];
+        guest_memory
+            .read_at(gfunction_id_gpa, &mut gfunction_id_bytes)
+            .map_err(|err| {
+                tracelimit::warn_ratelimited!(
+                    gfunction_id_gpa,
+                    error = &err as &dyn std::error::Error,
+                    "failed to read TEE-IO GFunctionID"
+                );
+                HvError::OperationFailed
+            })?;
+        let gfunction_id = u64::from_le_bytes(gfunction_id_bytes);
+
+        let page_size = HV_PAGE_SIZE as usize;
+        let mut output_gpas = [0; OUTPUT_PAGE_COUNT];
+        for (index, output_gpa) in output_gpas.iter_mut().enumerate() {
+            let list_offset = (index as u64).checked_mul(8).ok_or_else(|| {
+                tracelimit::warn_ratelimited!(index, "TEE-IO output GPA-list offset overflow");
+                HvError::InvalidParameter
+            })?;
+            let list_entry_gpa = output_gpa_list.checked_add(list_offset).ok_or_else(|| {
+                tracelimit::warn_ratelimited!(
+                    output_gpa_list,
+                    list_offset,
+                    "TEE-IO output GPA-list address overflow"
+                );
+                HvError::InvalidParameter
+            })?;
+            let mut output_gpa_bytes = [0; 8];
+            guest_memory
+                .read_at(list_entry_gpa, &mut output_gpa_bytes)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        list_entry_gpa,
+                        error = &err as &dyn std::error::Error,
+                        "failed to read TEE-IO output GPA"
+                    );
+                    HvError::OperationFailed
+                })?;
+            *output_gpa = u64::from_le_bytes(output_gpa_bytes);
+            if *output_gpa % HV_PAGE_SIZE as u64 != 0 {
+                tracelimit::warn_ratelimited!(
+                    output_gpa = *output_gpa,
+                    "unaligned TEE-IO output GPA"
+                );
+                return Err(HvError::InvalidParameter);
+            }
+        }
+        if output_gpas[0] == output_gpas[1] {
+            tracelimit::warn_ratelimited!(
+                output_gpa = output_gpas[0],
+                "duplicate TEE-IO output GPAs"
             );
-            return hvdef::HvResult::Err(HvError::OperationFailed);
+            return Err(HvError::InvalidParameter);
+        }
+
+        let reports = if recollect {
+            match self
+                .vp
+                .partition
+                .teeio_device_data
+                .poll_report_recollection(gfunction_id)
+            {
+                Ok(Some(reports)) => reports,
+                Ok(None) => {
+                    let mut pending_payload = [0; REPORT_HEADER_SIZE];
+                    pending_payload[..8].copy_from_slice(&gfunction_id.to_le_bytes());
+                    self.write_teeio_output_pages(output_gpas, &pending_payload)?;
+                    return Ok(());
+                }
+                Err(err) => {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        error = %err,
+                        "failed to start or poll TEE-IO report recollection"
+                    );
+                    return Err(HvError::OperationFailed);
+                }
+            }
+        } else {
+            self.vp
+                .partition
+                .teeio_device_data
+                .reports_snapshot()
+                .into_iter()
+                .find(|reports| reports.gfunction_id == gfunction_id)
+                .ok_or_else(|| {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        "no cached TEE-IO reports for GFunctionID"
+                    );
+                    HvError::InvalidParameter
+                })?
+        };
+
+        let report_fields = [
+            reports.interface_report.as_deref(),
+            reports.attestation_report.as_deref(),
+            reports.bind_report.as_deref(),
+        ];
+        let mut report_lengths = [0; 3];
+        let mut report_count = 0;
+        let mut payload_size = REPORT_HEADER_SIZE;
+        let mut total_report_len = 0usize;
+        for (index, report) in report_fields.iter().enumerate() {
+            if let Some(report) = report {
+                report_count += 1;
+                report_lengths[index] = u32::try_from(report.len()).map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        report_len = report.len(),
+                        error = %err,
+                        "TEE-IO report length does not fit the output format"
+                    );
+                    HvError::InvalidParameter
+                })?;
+                total_report_len = total_report_len.checked_add(report.len()).ok_or_else(|| {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        "TEE-IO total report length overflow"
+                    );
+                    HvError::InvalidParameter
+                })?;
+                payload_size = payload_size.checked_add(report.len()).ok_or_else(|| {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        "TEE-IO report payload size overflow"
+                    );
+                    HvError::InvalidParameter
+                })?;
+            }
+        }
+        if report_count == 0 {
+            tracelimit::warn_ratelimited!(
+                gfunction_id,
+                "no TEE-IO reports available for GFunctionID"
+            );
+            return Err(HvError::OperationFailed);
+        }
+        if recollect && total_report_len == 0 {
+            tracelimit::warn_ratelimited!(
+                gfunction_id,
+                "TEE-IO reports must not all be empty"
+            );
+            return Err(HvError::OperationFailed);
+        }
+
+        let output_capacity = page_size.checked_mul(OUTPUT_PAGE_COUNT).ok_or_else(|| {
+            tracelimit::warn_ratelimited!("TEE-IO output capacity overflow");
+            HvError::InvalidParameter
+        })?;
+        if payload_size > output_capacity {
+            tracelimit::warn_ratelimited!(
+                gfunction_id,
+                payload_size,
+                output_capacity,
+                "TEE-IO reports exceed the two output pages"
+            );
+            return Err(HvError::InvalidParameter);
+        }
+
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(payload_size).map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                gfunction_id,
+                payload_size,
+                error = %err,
+                "failed to allocate TEE-IO report payload"
+            );
+            HvError::OperationFailed
+        })?;
+        // Emit GFunctionID, total report bytes, then each report length and its bytes.
+        payload.extend_from_slice(&gfunction_id.to_le_bytes());
+        payload.extend_from_slice(
+            &u32::try_from(total_report_len)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        gfunction_id,
+                        total_report_len,
+                        error = %err,
+                        "TEE-IO total report length does not fit the output format"
+                    );
+                    HvError::InvalidParameter
+                })?
+                .to_le_bytes(),
+        );
+        for (report_length, report) in report_lengths.into_iter().zip(report_fields) {
+            payload.extend_from_slice(&report_length.to_le_bytes());
+            if let Some(report) = report {
+                payload.extend_from_slice(report);
+            }
+        }
+
+        tracelimit::info_ratelimited!(
+            report_type,
+            gfunction_id,
+            report_count,
+            payload_size,
+            "writing selected TEE-IO reports to output GPA pages"
+        );
+        self.write_teeio_output_pages(output_gpas, &payload)?;
+        Ok(())
+    }
+
+    fn write_teeio_output_pages(
+        &self,
+        output_gpas: [u64; 2],
+        payload: &[u8],
+    ) -> hvdef::HvResult<()> {
+        let page_size = HV_PAGE_SIZE as usize;
+        let output_capacity = page_size.checked_mul(output_gpas.len()).ok_or_else(|| {
+            tracelimit::warn_ratelimited!("TEE-IO output capacity overflow");
+            HvError::InvalidParameter
+        })?;
+        if payload.len() > output_capacity {
+            tracelimit::warn_ratelimited!(
+                payload_size = payload.len(),
+                output_capacity,
+                "TEE-IO payload exceeds the output GPA pages"
+            );
+            return Err(HvError::InvalidParameter);
+        }
+
+        let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
+        for (index, output_gpa) in output_gpas.into_iter().enumerate() {
+            let start = index * page_size;
+            let end = (start + page_size).min(payload.len());
+            let mut output_page = [0; HV_PAGE_SIZE as usize];
+            if start < end {
+                output_page[..end - start].copy_from_slice(&payload[start..end]);
+            }
+            guest_memory
+                .write_at(output_gpa, &output_page)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        output_gpa,
+                        error = &err as &dyn std::error::Error,
+                        "failed to write TEE-IO reports to guest memory"
+                    );
+                    HvError::OperationFailed
+                })?;
+        }
+        Ok(())
+    }
+
+    fn report_type_v1(
+        &self,
+        reserved: u32,
+        input_gpa_cnt: u32,
+        output_gpa_cnt: u32,
+        input_gpa_list: u64,
+        output_gpa_list: u64,
+    ) -> hvdef::HvResult<()> {
+        // The v1 report data is optional and fits in one page; the report
+        // output always requires one page.
+        if reserved != 0 || input_gpa_cnt > 1 || output_gpa_cnt != 1 {
+            tracelimit::warn_ratelimited!(
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                "invalid GPA-list counts for TD_REPORT_V1"
+            );
+            return Err(HvError::InvalidParameter);
+        }
+
+        let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
+
+        let mut report_data = [0; TDX_REPORT_DATA_SIZE];
+        if input_gpa_cnt == 1 {
+            let mut input_gpa_bytes = [0; 8];
+            guest_memory
+                .read_at(input_gpa_list, &mut input_gpa_bytes)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        input_gpa_list,
+                        error = &err as &dyn std::error::Error,
+                        "failed to read TD report input GPA list"
+                    );
+                    HvError::OperationFailed
+                })?;
+            let report_data_gpa = u64::from_le_bytes(input_gpa_bytes);
+
+            guest_memory
+                .read_at(report_data_gpa, &mut report_data)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        report_data_gpa,
+                        error = &err as &dyn std::error::Error,
+                        "failed to read TD report data from guest memory"
+                    );
+                    HvError::OperationFailed
+                })?;
+        }
+
+        let mut output_gpa_bytes = [0; 8];
+        guest_memory
+            .read_at(output_gpa_list, &mut output_gpa_bytes)
+            .map_err(|err| {
+                tracelimit::warn_ratelimited!(
+                    output_gpa_list,
+                    error = &err as &dyn std::error::Error,
+                    "failed to read TD report output GPA list"
+                );
+                HvError::OperationFailed
+            })?;
+        let report_gpa = u64::from_le_bytes(output_gpa_bytes);
+
+        let tdx = tdx_guest_device::TdxGuestDevice::open().map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "failed to open /dev/tdx_guest"
+            );
+            HvError::OperationFailed
+        })?;
+        let report = tdx.get_report(report_data, 0).map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                error = &err as &dyn std::error::Error,
+                "failed to get TD report"
+            );
+            HvError::OperationFailed
+        })?;
+
+        guest_memory
+            .write_at(report_gpa, report.as_bytes())
+            .map_err(|err| {
+                tracelimit::warn_ratelimited!(
+                    report_gpa,
+                    error = &err as &dyn std::error::Error,
+                    "failed to write TD report to guest memory"
+                );
+                HvError::OperationFailed
+            })?;
+
+        Ok(())
+    }
+
+    fn report_type_teeio_status(
+        &self,
+        reserved: u32,
+        input_gpa_cnt: u32,
+        output_gpa_cnt: u32,
+        output_gpa_list: u64,
+    ) -> hvdef::HvResult<()> {
+        if reserved != 0 || input_gpa_cnt > 1 || output_gpa_cnt == 0 {
+            tracelimit::warn_ratelimited!(
+                reserved,
+                input_gpa_cnt,
+                output_gpa_cnt,
+                "invalid GPA-list counts for TD_REPORT_TEEIO_STATUS"
+            );
+            return Err(HvError::InvalidParameter);
+        }
+
+        let devices = self.vp.partition.teeio_device_data.snapshot();
+        let status_size = devices
+            .iter()
+            .try_fold(2usize, |size, device| size.checked_add(device.status_data.len()))
+            .and_then(|size| size.checked_add(devices.len().saturating_sub(1)))
+            .ok_or_else(|| {
+                tracelimit::warn_ratelimited!(
+                    "TEE-IO status payload size overflow"
+                );
+                HvError::InvalidParameter
+            })?;
+
+        let page_size = HV_PAGE_SIZE as usize;
+        let output_page_count = usize::try_from(output_gpa_cnt).map_err(|_| {
+            tracelimit::warn_ratelimited!(output_gpa_cnt, "invalid output GPA count");
+            HvError::InvalidParameter
+        })?;
+        let output_capacity = output_page_count.checked_mul(page_size).ok_or_else(|| {
+            tracelimit::warn_ratelimited!(output_gpa_cnt, "output GPA capacity overflow");
+            HvError::InvalidParameter
+        })?;
+        if status_size > output_capacity {
+            tracelimit::warn_ratelimited!(
+                status_size,
+                output_capacity,
+                "output GPA list is too small for TEE-IO status data"
+            );
+            return Err(HvError::InvalidParameter);
+        }
+
+        let mut status_payload = Vec::new();
+        status_payload.try_reserve_exact(status_size).map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                status_size,
+                error = %err,
+                "failed to allocate TEE-IO status payload"
+            );
+            HvError::OperationFailed
+        })?;
+        status_payload.push(b'[');
+        for (index, device) in devices.iter().enumerate() {
+            if device.status_data.is_empty() {
+                tracelimit::warn_ratelimited!(
+                    gfunction_id = device.gfunction_id,
+                    "empty TEE-IO device status data"
+                );
+                return Err(HvError::OperationFailed);
+            }
+            if index != 0 {
+                status_payload.push(b',');
+            }
+            status_payload.extend_from_slice(&device.status_data);
+        }
+        status_payload.push(b']');
+
+        let required_pages = status_payload.len().div_ceil(page_size);
+        let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
+        let mut output_gpas = Vec::new();
+        output_gpas.try_reserve_exact(required_pages).map_err(|err| {
+            tracelimit::warn_ratelimited!(
+                required_pages,
+                error = %err,
+                "failed to allocate TEE-IO output GPA list"
+            );
+            HvError::OperationFailed
+        })?;
+
+        for index in 0..required_pages {
+            let list_offset = (index as u64).checked_mul(8).ok_or_else(|| {
+                tracelimit::warn_ratelimited!(index, "TEE-IO output GPA-list offset overflow");
+                HvError::InvalidParameter
+            })?;
+            let list_entry_gpa = output_gpa_list.checked_add(list_offset).ok_or_else(|| {
+                tracelimit::warn_ratelimited!(output_gpa_list, list_offset, "output GPA-list address overflow");
+                HvError::InvalidParameter
+            })?;
+            let mut output_gpa_bytes = [0; 8];
+            guest_memory
+                .read_at(list_entry_gpa, &mut output_gpa_bytes)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        list_entry_gpa,
+                        error = &err as &dyn std::error::Error,
+                        "failed to read TEE-IO output GPA"
+                    );
+                    HvError::OperationFailed
+                })?;
+            output_gpas.push(u64::from_le_bytes(output_gpa_bytes));
+        }
+
+        tracelimit::info_ratelimited!(
+            device_count = devices.len(),
+            status_size,
+            required_pages,
+            "writing TEE-IO device status data"
+        );
+        for (index, output_gpa) in output_gpas.into_iter().enumerate() {
+            let start = index * page_size;
+            let end = (start + page_size).min(status_payload.len());
+            let mut output_page = [0; HV_PAGE_SIZE as usize];
+            output_page[..end - start].copy_from_slice(&status_payload[start..end]);
+            guest_memory
+                .write_at(output_gpa, &output_page)
+                .map_err(|err| {
+                    tracelimit::warn_ratelimited!(
+                        output_gpa,
+                        error = &err as &dyn std::error::Error,
+                        "failed to write TEE-IO status data to guest memory"
+                    );
+                    HvError::OperationFailed
+                })?;
         }
 
         Ok(())
@@ -4534,6 +5056,12 @@ impl hv1_hypercall::TdxVmCallGetReport for UhHypercallHandler<'_, '_, TdxBacked>
 
 impl hv1_hypercall::TdxVmCallVerifyReport for UhHypercallHandler<'_, '_, TdxBacked> {
     fn verify_report(&self, partition_id: u64, report_gpa: u64) -> hvdef::HvResult<()> {
+        tracelimit::info_ratelimited!(
+            partition_id,
+            report_gpa,
+            "handling TDX verify report hypercall"
+        );
+
         let guest_memory = &self.vp.partition.gm[self.intercepted_vtl];
         let mut report_mac = [0; TDX_REPORT_MAC_SIZE];
         guest_memory
@@ -4561,7 +5089,14 @@ impl hv1_hypercall::TdxVmCallVerifyReport for UhHypercallHandler<'_, '_, TdxBack
                 "failed to verify TD report MAC"
             );
             HvError::OperationFailed
-        })
+        })?;
+
+        tracelimit::info_ratelimited!(
+            partition_id,
+            report_gpa,
+            "TD report MAC verification succeeded"
+        );
+        Ok(())
     }
 }
 

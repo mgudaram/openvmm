@@ -89,6 +89,7 @@ use hvdef::hypercall::HvInterceptType;
 use inspect::Inspect;
 use inspect::InspectMut;
 use memory_range::MemoryRange;
+use openhcl_tdisp::TeeIoDeviceDataStore;
 use pal::unix::affinity;
 use pal::unix::affinity::CpuSet;
 use pal_async::driver::Driver;
@@ -252,6 +253,8 @@ struct UhPartitionInner {
     #[inspect(hex, with = "|x| inspect::iter_by_index(x.read().into_inner())")]
     device_vector_table: RwLock<IrrBitmap>,
     vmbus_relay: bool,
+    #[inspect(skip)]
+    teeio_device_data: TeeIoDeviceDataStore,
     synic_ports: virt::synic::SynicPortMap,
 }
 
@@ -1452,9 +1455,12 @@ fn set_vtl2_vsm_partition_config(hcl: &Hcl) -> Result<(), Error> {
 /// Configuration parameters supplied to [`UhProtoPartition::new`].
 ///
 /// These do not include runtime resources.
+#[derive(Clone)]
 pub struct UhPartitionNewParams<'a> {
     /// The isolation type for the partition.
     pub isolation: IsolationType,
+    /// Shared cache of TEE-IO device metadata.
+    pub teeio_device_data: TeeIoDeviceDataStore,
     /// Hide isolation from the guest. The guest will run as if it is not
     /// isolated.
     pub hide_isolation: bool,
@@ -1745,7 +1751,10 @@ impl<'a> UhProtoPartition<'a> {
 
         Ok(UhProtoPartition {
             hcl,
-            params: UhPartitionNewParams { vtom, ..*params },
+            params: UhPartitionNewParams {
+                vtom,
+                ..params.clone()
+            },
             guest_vsm_available,
             create_partition_available: privs.create_partitions(),
             #[cfg(guest_arch = "x86_64")]
@@ -2008,6 +2017,7 @@ impl<'a> UhProtoPartition<'a> {
             #[cfg(guest_arch = "x86_64")]
             device_vector_table: RwLock::new(IrrBitmap::new(Default::default())),
             intercept_debug_exceptions: params.intercept_debug_exceptions,
+            teeio_device_data: params.teeio_device_data.clone(),
             vmbus_relay: late_params.vmbus_relay,
             synic_ports: Default::default(),
         });

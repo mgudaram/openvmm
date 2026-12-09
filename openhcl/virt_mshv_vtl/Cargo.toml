@@ -21,6 +21,7 @@ hv1_hypercall.workspace = true
 hv1_structs.workspace = true
 hvdef.workspace = true
 memory_range.workspace = true
+openhcl_tdisp.workspace = true
 vm_topology.workspace = true
 guestmem.workspace = true
 sidecar_client.workspace = true

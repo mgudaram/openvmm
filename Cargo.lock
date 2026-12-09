@@ -5275,6 +5275,8 @@ name = "openhcl_tdisp"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "mesh",
+ "parking_lot",
  "tdisp",
  "tdisp_proto",
 ]
@@ -8595,6 +8597,7 @@ dependencies = [
  "nvme_spec",
  "openhcl_attestation_protocol",
  "openhcl_dma_manager",
+ "openhcl_tdisp",
  "pal",
  "pal_async",
  "pal_uring",
@@ -9234,6 +9237,7 @@ dependencies = [
  "memory_range",
  "mesh",
  "minircu",
+ "openhcl_tdisp",
  "pal",
  "pal_async",
  "pal_uring",

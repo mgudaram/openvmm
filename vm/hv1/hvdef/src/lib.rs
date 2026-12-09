@@ -2497,15 +2497,23 @@ pub mod hypercall {
 
     pub const TDX_MAX_REPORT_SIZE: usize = 2048;
 
+    pub const TDX_REPORT_TYPE_V1: u32 = 1;
+    pub const TDX_REPORT_TYPE_TEEIO: u32 = 2;
+    pub const TDX_REPORT_TYPE_TEEIO_RECOLLECT: u32 = 3;
+    pub const TDX_REPORT_TYPE_TEEIO_STATUS: u32 = 4;
+
     #[repr(C)]
     #[derive(Copy, Clone, Debug, IntoBytes, Immutable, KnownLayout, FromBytes)]
     pub struct TdxVmCallGetReport {
-        pub partition_id: u64,
-        pub report_gpa: u64,
-        pub vmpl: u32,
+        pub report_type: u32,
         pub reserved: u32,
-        pub report_data: [u8; x86defs::tdx::TDX_REPORT_DATA_SIZE],
+        pub input_gpa_cnt: u32,
+        pub output_gpa_cnt: u32,
+        pub input_gpa_list: u64,
+        pub output_gpa_list: u64,
     }
+
+    const _: () = assert!(size_of::<TdxVmCallGetReport>() == 0x20);
 
     /// Input for verifying a TDX report MAC structure in guest memory.
     #[repr(C)]
